@@ -15,6 +15,7 @@ BEGIN;
 \i :root/RECORDS_DBO/TABLES/USER_MESSAGING_STATUS.sql
 \i :root/RECORDS_API_DBO/PROCS/aip_user_messaging_status_insert.sql
 \i :root/RECORDS_API_DBO/PROCS/fetch_user_messaging_by_status.sql
+\i :root/PRODUCT_DBO/ONETIME_SCRIPTS/INSTALL_INVENTORY_MGMT.sql --product schema + inventory mgmt tables
 COMMIT;
 
 -- For any statements that must run outside a transaction:
