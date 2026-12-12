@@ -1,7 +1,7 @@
 CREATE OR REPLACE FUNCTION account_api_dbo.aip_fetch_reset_code(
     IN p_email_i VARCHAR,
-    IN p_reset_cd_i VARCHAR,
-    IN p_input_ts_i VARCHAR
+    IN p_reset_cd_i TIMESTAMP,
+    IN p_input_ts_i TIMESTAMP
 ) RETURNS TABLE (p_email_o VARCHAR,
                 p_reset_cd_o VARCHAR,
                 p_insert_ts_o TIMESTAMP,
