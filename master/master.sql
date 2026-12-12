@@ -7,6 +7,9 @@
 
 BEGIN;
 \i :root/ACCOUNT_API_DBO/PROCS/AIP_UPDATE_USER_INFO.sql
+\i :root/ACCOUNT_DBO/TABLES/USER_RESET_CODES.sql
+\i :root/ACCOUNT_API_DBO/PROCS/AIP_STORE_USER_RESET_CODE.sql
+\i :root/ACCOUNT_API_DBO/PROCS/AIP_FETCH_RESET_CODE.sql
 COMMIT;
 
 -- For any statements that must run outside a transaction:
