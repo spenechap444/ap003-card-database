@@ -7,7 +7,7 @@ CREATE OR REPLACE PROCEDURE ACCOUNT_API_DBO.aip_store_user_reset_code(
 AS $$
 DECLARE
   BEGIN
-    INSERT INTO USER_RESET_CODES(EMAIL,
+    INSERT INTO ACCOUNT_DBO.USER_RESET_CODES(EMAIL,
                                 RESET_CODE,
                                 INSERT_TS,
                                 EXPIRY_TS)
