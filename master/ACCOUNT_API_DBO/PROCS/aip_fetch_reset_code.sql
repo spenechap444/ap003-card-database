@@ -8,8 +8,8 @@ BEGIN
   RETURN QUERY SELECT EMAIL, RESET_CODE, INSERT_TS, EXPIRY_TS
                FROM ACCOUNT_DBO.USER_RESET_CODES
                WHERE EMAIL = p_email_i
-                 AND INSERT_TS >= p_timestamp_i
-                 AND EXPIRY_TS <= p_timestamp_i
+                 AND INSERT_TS <= p_timestamp_i
+                 AND EXPIRY_TS > p_timestamp_i
                ORDER BY INSERT_TS DESC
                LIMIT 1;
 EXCEPTION WHEN OTHERS THEN
