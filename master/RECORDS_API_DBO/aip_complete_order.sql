@@ -1,0 +1,236 @@
+-- Handles checkout.session.completed once Stripe says payment_status = 'paid':
+-- records the event, marks the order paid, turns the holds into sales and writes
+-- the inventory ledger, all in one transaction.
+--
+-- P_ITEM_TAXES_I (optional): [{"order_item_id": 5, "tax_cents": 120}]
+--
+-- P_RESULT_CD_O:
+--   PAID             this call paid the order; send the confirmation email
+--   NEEDS_REVIEW     money was taken but something is off; see ORDERS.REVIEW_REASON
+--   ALREADY_PAID     this session was already recorded; nothing changed
+--   DUPLICATE_EVENT  this event was already handled; nothing changed
+--   NOT_FOUND        no such order; the event is logged as failed, so answer 5xx and let Stripe retry
+CREATE OR REPLACE PROCEDURE RECORDS_API_DBO.AIP_COMPLETE_ORDER (
+	P_EVENT_ID_I            IN VARCHAR(100),
+	P_EVENT_TYPE_I          IN VARCHAR(100),
+	P_LIVEMODE_I            IN BOOLEAN,
+	P_ORDER_NUMBER_I        IN VARCHAR(20),
+	P_CHECKOUT_SESSION_ID_I IN VARCHAR(300),
+	P_PAYMENT_INTENT_ID_I   IN VARCHAR(100),
+	P_CHARGE_ID_I           IN VARCHAR(100),
+	P_SUBTOTAL_CENTS_I      IN INTEGER,
+	P_SHIPPING_CENTS_I      IN INTEGER,
+	P_TAX_CENTS_I           IN INTEGER,
+	P_TOTAL_CENTS_I         IN INTEGER,
+	P_CURRENCY_I            IN VARCHAR(3),
+	P_CARD_BRAND_I          IN VARCHAR(30),
+	P_CARD_LAST4_I          IN VARCHAR(4),
+	P_SHIP_NAME_I           IN VARCHAR(100),
+	P_SHIP_ADDRESS_LINE1_I  IN VARCHAR(300),
+	P_SHIP_ADDRESS_LINE2_I  IN VARCHAR(300),
+	P_SHIP_CITY_I           IN VARCHAR(100),
+	P_SHIP_STATE_CD_I       IN VARCHAR(50),
+	P_SHIP_POSTAL_CD_I      IN VARCHAR(20),
+	P_SHIP_COUNTRY_CD_I     IN VARCHAR(2),
+	P_ITEM_TAXES_I          IN JSONB,
+	P_RESULT_CD_O           INOUT VARCHAR(30)
+)
+AS $$
+DECLARE
+	v_order     RECORDS_DBO.ORDERS%ROWTYPE;
+	v_item      RECORD;
+	v_new_flag  VARCHAR(1);
+	v_review    VARCHAR(300);
+	v_cost      INTEGER;
+BEGIN
+	IF P_ORDER_NUMBER_I IS NULL OR P_CHECKOUT_SESSION_ID_I IS NULL OR P_SUBTOTAL_CENTS_I IS NULL
+	   OR P_SHIPPING_CENTS_I IS NULL OR P_TAX_CENTS_I IS NULL OR P_TOTAL_CENTS_I IS NULL
+	   OR P_CURRENCY_I IS NULL THEN
+		RAISE EXCEPTION 'Input parameters cannot be null';
+	END IF;
+
+	SELECT * INTO v_order
+	  FROM RECORDS_DBO.ORDERS
+	 WHERE ORDER_NUMBER = P_ORDER_NUMBER_I
+	   FOR UPDATE;
+
+	IF NOT FOUND THEN
+		CALL RECORDS_API_DBO.AIP_RECORD_STRIPE_EVENT(P_EVENT_ID_I, P_EVENT_TYPE_I, P_CHECKOUT_SESSION_ID_I,
+			P_LIVEMODE_I, 'failed', 'Order ' || P_ORDER_NUMBER_I || ' not found', v_new_flag);
+		P_RESULT_CD_O := 'NOT_FOUND';
+		RETURN;
+	END IF;
+
+	CALL RECORDS_API_DBO.AIP_RECORD_STRIPE_EVENT(P_EVENT_ID_I, P_EVENT_TYPE_I, P_CHECKOUT_SESSION_ID_I,
+		P_LIVEMODE_I, 'processed', NULL, v_new_flag);
+	IF v_new_flag = 'N' THEN
+		P_RESULT_CD_O := 'DUPLICATE_EVENT';
+		RETURN;
+	END IF;
+
+	IF EXISTS (SELECT 1 FROM RECORDS_DBO.PAYMENTS
+				WHERE CHECKOUT_SESSION_ID = P_CHECKOUT_SESSION_ID_I
+				  AND STATUS = 'paid') THEN
+		P_RESULT_CD_O := 'ALREADY_PAID';
+		RETURN;
+	END IF;
+
+	-- Insert covers a session that was paid before AIP_ATTACH_CHECKOUT_SESSION ran.
+	UPDATE RECORDS_DBO.PAYMENTS
+	SET STATUS = 'paid',
+		PAYMENT_INTENT_ID = P_PAYMENT_INTENT_ID_I,
+		CHARGE_ID = P_CHARGE_ID_I,
+		AMOUNT_CENTS = P_TOTAL_CENTS_I,
+		CURRENCY = UPPER(P_CURRENCY_I),
+		CARD_BRAND = P_CARD_BRAND_I,
+		CARD_LAST4 = P_CARD_LAST4_I,
+		UPDATE_ID = CURRENT_USER,
+		UPDATE_TS = CURRENT_TIMESTAMP
+	WHERE CHECKOUT_SESSION_ID = P_CHECKOUT_SESSION_ID_I
+	  AND ORDER_ID = v_order.ORDER_ID;
+	IF NOT FOUND THEN
+		INSERT INTO RECORDS_DBO.PAYMENTS (
+			ORDER_ID,
+			CHECKOUT_SESSION_ID,
+			PAYMENT_INTENT_ID,
+			CHARGE_ID,
+			STATUS,
+			AMOUNT_CENTS,
+			CURRENCY,
+			CARD_BRAND,
+			CARD_LAST4,
+			LIVEMODE,
+			CREATE_ID,
+			CREATE_TS
+		) VALUES (
+			v_order.ORDER_ID,
+			P_CHECKOUT_SESSION_ID_I,
+			P_PAYMENT_INTENT_ID_I,
+			P_CHARGE_ID_I,
+			'paid',
+			P_TOTAL_CENTS_I,
+			UPPER(P_CURRENCY_I),
+			P_CARD_BRAND_I,
+			P_CARD_LAST4_I,
+			P_LIVEMODE_I,
+			CURRENT_USER,
+			CURRENT_TIMESTAMP
+		);
+	END IF;
+
+	IF v_order.STATUS IN ('expired', 'cancelled') THEN
+		v_review := 'Payment received after the hold was released; stock was not taken';
+	ELSIF v_order.STATUS <> 'pending_payment' THEN
+		-- Keep the first payment's totals and address; only flag the second one.
+		UPDATE RECORDS_DBO.ORDERS
+		SET STATUS = 'needs_review',
+			REVIEW_REASON = 'Second payment received: ' || LEFT(P_CHECKOUT_SESSION_ID_I, 200),
+			UPDATE_ID = CURRENT_USER,
+			UPDATE_TS = CURRENT_TIMESTAMP
+		WHERE ORDER_ID = v_order.ORDER_ID;
+		P_RESULT_CD_O := 'NEEDS_REVIEW';
+		RETURN;
+	ELSE
+		IF P_SUBTOTAL_CENTS_I <> v_order.SUBTOTAL_CENTS
+		   OR P_TOTAL_CENTS_I <> P_SUBTOTAL_CENTS_I + P_SHIPPING_CENTS_I + P_TAX_CENTS_I
+		   OR UPPER(P_CURRENCY_I) <> v_order.CURRENCY THEN
+			v_review := FORMAT('Amount mismatch: order subtotal %s %s, Stripe subtotal %s %s, total %s',
+				v_order.SUBTOTAL_CENTS, v_order.CURRENCY, P_SUBTOTAL_CENTS_I, UPPER(P_CURRENCY_I), P_TOTAL_CENTS_I);
+		END IF;
+
+		-- Same lock order as AIP_CREATE_ORDER.
+		FOR v_item IN
+			SELECT ORDER_ITEM_ID, VARIANT_ID, UNIT_ID, SLOT_ID, QUANTITY
+			  FROM RECORDS_DBO.ORDER_ITEMS
+			 WHERE ORDER_ID = v_order.ORDER_ID
+			 ORDER BY SLOT_ID NULLS FIRST, UNIT_ID NULLS FIRST, VARIANT_ID
+		LOOP
+			IF v_item.SLOT_ID IS NOT NULL THEN
+				UPDATE PRODUCT_DBO.BREAK_SLOTS
+				SET STATUS = 'sold',
+					RESERVED_UNTIL = NULL,
+					SOLD_AT = CURRENT_TIMESTAMP
+				WHERE SLOT_ID = v_item.SLOT_ID
+				  AND ORDER_ID = v_order.ORDER_ID
+				  AND STATUS = 'reserved';
+			ELSIF v_item.UNIT_ID IS NOT NULL THEN
+				UPDATE PRODUCT_DBO.INVENTORY_UNITS
+				SET STATUS = 'sold',
+					RESERVED_UNTIL = NULL
+				WHERE UNIT_ID = v_item.UNIT_ID
+				  AND ORDER_ID = v_order.ORDER_ID
+				  AND STATUS = 'reserved'
+				RETURNING COST_CENTS INTO v_cost;
+			ELSE
+				UPDATE PRODUCT_DBO.PRODUCT_VARIANTS
+				SET QUANTITY_ON_HAND = QUANTITY_ON_HAND - v_item.QUANTITY,
+					QUANTITY_RESERVED = QUANTITY_RESERVED - v_item.QUANTITY
+				WHERE VARIANT_ID = v_item.VARIANT_ID
+				RETURNING COST_CENTS INTO v_cost;
+			END IF;
+
+			IF NOT FOUND THEN
+				RAISE EXCEPTION 'Stock for order item % is no longer held by order %',
+					v_item.ORDER_ITEM_ID, P_ORDER_NUMBER_I;
+			END IF;
+
+			-- Break slots are not stock, so they have no ledger row.
+			IF v_item.VARIANT_ID IS NOT NULL THEN
+				INSERT INTO PRODUCT_DBO.INVENTORY_TRANSACTIONS (
+					VARIANT_ID,
+					UNIT_ID,
+					DELTA,
+					REASON,
+					REFERENCE_TYPE,
+					REFERENCE_ID,
+					UNIT_COST_CENTS,
+					CREATED_BY
+				) VALUES (
+					v_item.VARIANT_ID,
+					v_item.UNIT_ID,
+					-v_item.QUANTITY,
+					'sale',
+					'order_item',
+					v_item.ORDER_ITEM_ID::TEXT,
+					v_cost,
+					'system:stripe_webhook'
+				);
+			END IF;
+		END LOOP;
+	END IF;
+
+	IF P_ITEM_TAXES_I IS NOT NULL THEN
+		UPDATE RECORDS_DBO.ORDER_ITEMS oi
+		SET TAX_CENTS = t.TAX_CENTS,
+			UPDATE_ID = CURRENT_USER,
+			UPDATE_TS = CURRENT_TIMESTAMP
+		FROM jsonb_to_recordset(P_ITEM_TAXES_I) AS t(ORDER_ITEM_ID BIGINT, TAX_CENTS INTEGER)
+		WHERE oi.ORDER_ITEM_ID = t.ORDER_ITEM_ID
+		  AND oi.ORDER_ID = v_order.ORDER_ID;
+	END IF;
+
+	UPDATE RECORDS_DBO.ORDERS
+	SET STATUS = CASE WHEN v_review IS NULL THEN 'paid' ELSE 'needs_review' END,
+		REVIEW_REASON = v_review,
+		SHIPPING_CENTS = P_SHIPPING_CENTS_I,
+		TAX_CENTS = P_TAX_CENTS_I,
+		TOTAL_CENTS = P_TOTAL_CENTS_I,
+		RESERVED_UNTIL = NULL,
+		PAID_AT = CURRENT_TIMESTAMP,
+		SHIP_NAME = P_SHIP_NAME_I,
+		SHIP_ADDRESS_LINE1 = P_SHIP_ADDRESS_LINE1_I,
+		SHIP_ADDRESS_LINE2 = P_SHIP_ADDRESS_LINE2_I,
+		SHIP_CITY = P_SHIP_CITY_I,
+		SHIP_STATE_CD = P_SHIP_STATE_CD_I,
+		SHIP_POSTAL_CD = P_SHIP_POSTAL_CD_I,
+		SHIP_COUNTRY_CD = P_SHIP_COUNTRY_CD_I,
+		UPDATE_ID = CURRENT_USER,
+		UPDATE_TS = CURRENT_TIMESTAMP
+	WHERE ORDER_ID = v_order.ORDER_ID;
+
+	P_RESULT_CD_O := CASE WHEN v_review IS NULL THEN 'PAID' ELSE 'NEEDS_REVIEW' END;
+
+	EXCEPTION WHEN OTHERS THEN
+		RAISE EXCEPTION 'Error in AIP_COMPLETE_ORDER: %', SQLERRM USING ERRCODE = SQLSTATE;
+END;
+$$ LANGUAGE plpgsql;

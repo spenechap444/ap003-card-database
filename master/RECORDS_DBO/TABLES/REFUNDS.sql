@@ -1,0 +1,25 @@
+-- One row per Stripe refund, whether made through the app or the Stripe dashboard.
+CREATE TABLE IF NOT EXISTS RECORDS_DBO.REFUNDS (
+    REFUND_ID           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    STRIPE_REFUND_ID    VARCHAR(100) NOT NULL, --re_...
+    PAYMENT_ID          BIGINT NOT NULL REFERENCES RECORDS_DBO.PAYMENTS (PAYMENT_ID),
+    AMOUNT_CENTS        INTEGER NOT NULL,
+    REASON              VARCHAR(300),
+    STATUS              VARCHAR(20) NOT NULL, --Stripe's refund status
+    RESTOCK_FLAG        VARCHAR(1) NOT NULL DEFAULT 'N', --Y, N
+    ITEMS_APPLIED_TS    TIMESTAMPTZ, --set once the refunded items are recorded, so they are never applied twice
+    REQUESTED_BY        VARCHAR(100), --admin email, or NULL if made in the Stripe dashboard
+    CREATE_ID           VARCHAR(30) NOT NULL,
+    CREATE_TS           TIMESTAMPTZ NOT NULL,
+    UPDATE_ID           VARCHAR(30),
+    UPDATE_TS           TIMESTAMPTZ,
+
+    CONSTRAINT UQ_REFUNDS_STRIPE_ID UNIQUE (STRIPE_REFUND_ID),
+    CONSTRAINT CK_REFUNDS_STATUS CHECK (STATUS IN ('pending','requires_action','succeeded','failed','canceled')),
+    CONSTRAINT CK_REFUNDS_AMOUNT CHECK (AMOUNT_CENTS > 0),
+    CONSTRAINT CK_REFUNDS_RESTOCK CHECK (RESTOCK_FLAG IN ('Y','N'))
+);
+
+CREATE INDEX IF NOT EXISTS IX_REFUNDS_PAYMENT ON RECORDS_DBO.REFUNDS (PAYMENT_ID);
+
+GRANT INSERT, UPDATE, SELECT ON RECORDS_DBO.REFUNDS TO APPUSER;

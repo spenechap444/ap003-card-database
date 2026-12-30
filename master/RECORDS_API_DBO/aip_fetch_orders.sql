@@ -1,0 +1,105 @@
+-- One order (pass P_ORDER_NUMBER_I) or an order history (pass NULL), newest first.
+-- Always limited to P_ACCOUNT_ID_I. Only P_ADMIN_FLAG_I = 'Y' may leave the account
+-- NULL to see every account, so Flask must set it only behind @require_admin.
+-- P_PAYMENT_INTENT_ID_O is for refunds; don't return it to customers.
+CREATE OR REPLACE FUNCTION RECORDS_API_DBO.AIP_FETCH_ORDERS (
+	P_ACCOUNT_ID_I      IN VARCHAR(300),
+	P_ORDER_NUMBER_I    IN VARCHAR(20),
+	P_ADMIN_FLAG_I      IN VARCHAR(1),
+	P_LIMIT_I           IN INTEGER,
+	P_OFFSET_I          IN INTEGER
+)
+RETURNS TABLE ( P_ORDER_NUMBER_O        VARCHAR(20),
+				P_EMAIL_O               VARCHAR(100),
+				P_STATUS_O              VARCHAR(20),
+				P_FULFILLMENT_STATUS_O  VARCHAR(20),
+				P_REVIEW_REASON_O       VARCHAR(300),
+				P_CURRENCY_O            VARCHAR(3),
+				P_SUBTOTAL_CENTS_O      INTEGER,
+				P_SHIPPING_CENTS_O      INTEGER,
+				P_TAX_CENTS_O           INTEGER,
+				P_TOTAL_CENTS_O         INTEGER,
+				P_REFUNDED_CENTS_O      INTEGER,
+				P_CREATE_TS_O           TIMESTAMPTZ,
+				P_RESERVED_UNTIL_O      TIMESTAMPTZ,
+				P_PAID_AT_O             TIMESTAMPTZ,
+				P_SHIP_NAME_O           VARCHAR(100),
+				P_SHIP_ADDRESS_LINE1_O  VARCHAR(300),
+				P_SHIP_ADDRESS_LINE2_O  VARCHAR(300),
+				P_SHIP_CITY_O           VARCHAR(100),
+				P_SHIP_STATE_CD_O       VARCHAR(50),
+				P_SHIP_POSTAL_CD_O      VARCHAR(20),
+				P_SHIP_COUNTRY_CD_O     VARCHAR(2),
+				P_CHECKOUT_SESSION_ID_O VARCHAR(300),
+				P_PAYMENT_INTENT_ID_O   VARCHAR(100),
+				P_CARD_BRAND_O          VARCHAR(30),
+				P_CARD_LAST4_O          VARCHAR(4),
+				P_ITEMS_O               JSONB )
+AS $$
+BEGIN
+	IF P_ACCOUNT_ID_I IS NULL AND COALESCE(P_ADMIN_FLAG_I, 'N') <> 'Y' THEN
+		RAISE EXCEPTION 'Account id is required';
+	END IF;
+
+	RETURN QUERY
+	SELECT
+		o.ORDER_NUMBER,
+		o.EMAIL,
+		o.STATUS,
+		o.FULFILLMENT_STATUS,
+		o.REVIEW_REASON,
+		o.CURRENCY::VARCHAR,
+		o.SUBTOTAL_CENTS,
+		o.SHIPPING_CENTS,
+		o.TAX_CENTS,
+		o.TOTAL_CENTS,
+		o.REFUNDED_CENTS,
+		o.CREATE_TS,
+		o.RESERVED_UNTIL,
+		o.PAID_AT,
+		o.SHIP_NAME,
+		o.SHIP_ADDRESS_LINE1,
+		o.SHIP_ADDRESS_LINE2,
+		o.SHIP_CITY,
+		o.SHIP_STATE_CD,
+		o.SHIP_POSTAL_CD,
+		o.SHIP_COUNTRY_CD,
+		pay.CHECKOUT_SESSION_ID,
+		pay.PAYMENT_INTENT_ID,
+		pay.CARD_BRAND,
+		pay.CARD_LAST4,
+		items.ITEMS
+	FROM RECORDS_DBO.ORDERS o
+	LEFT JOIN LATERAL (
+		SELECT p.CHECKOUT_SESSION_ID, p.PAYMENT_INTENT_ID, p.CARD_BRAND, p.CARD_LAST4
+		  FROM RECORDS_DBO.PAYMENTS p
+		 WHERE p.ORDER_ID = o.ORDER_ID
+		 ORDER BY (p.STATUS = 'paid') DESC, p.PAYMENT_ID DESC
+		 LIMIT 1
+	) pay ON TRUE
+	LEFT JOIN LATERAL (
+		SELECT jsonb_agg(jsonb_build_object(
+				   'order_item_id', oi.ORDER_ITEM_ID,
+				   'variant_id', oi.VARIANT_ID,
+				   'unit_id', oi.UNIT_ID,
+				   'slot_id', oi.SLOT_ID,
+				   'sku', oi.SKU,
+				   'description', oi.DESCRIPTION,
+				   'quantity', oi.QUANTITY,
+				   'unit_price_cents', oi.UNIT_PRICE_CENTS,
+				   'tax_cents', oi.TAX_CENTS,
+				   'refunded_quantity', oi.REFUNDED_QUANTITY)
+				   ORDER BY oi.ORDER_ITEM_ID) AS ITEMS
+		  FROM RECORDS_DBO.ORDER_ITEMS oi
+		 WHERE oi.ORDER_ID = o.ORDER_ID
+	) items ON TRUE
+	WHERE (P_ACCOUNT_ID_I IS NULL OR o.ACCOUNT_ID = P_ACCOUNT_ID_I)
+	  AND (P_ORDER_NUMBER_I IS NULL OR o.ORDER_NUMBER = P_ORDER_NUMBER_I)
+	ORDER BY o.CREATE_TS DESC, o.ORDER_ID DESC
+	LIMIT COALESCE(P_LIMIT_I, 50)
+	OFFSET COALESCE(P_OFFSET_I, 0);
+
+	EXCEPTION WHEN OTHERS THEN
+		RAISE EXCEPTION 'Error in function AIP_FETCH_ORDERS: %', SQLERRM USING ERRCODE = SQLSTATE;
+END;
+$$ LANGUAGE plpgsql;

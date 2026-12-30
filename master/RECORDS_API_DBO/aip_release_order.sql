@@ -1,0 +1,103 @@
+-- Returns a pending order's held stock. Safe to call more than once.
+-- If the order has a Stripe session, call this only after Stripe confirms the
+-- session is expired, or the customer could still pay for stock back on sale.
+-- Pass the event parameters for checkout.session.expired; pass NULL for them when
+-- the customer cancels or the expiry job runs.
+--
+-- P_RESULT_CD_O: RELEASED, NOT_PENDING (nothing changed), DUPLICATE_EVENT, NOT_FOUND
+CREATE OR REPLACE PROCEDURE RECORDS_API_DBO.AIP_RELEASE_ORDER (
+	P_ORDER_NUMBER_I        IN VARCHAR(20),
+	P_STATUS_I              IN VARCHAR(20), --expired, cancelled
+	P_EVENT_ID_I            IN VARCHAR(100),
+	P_EVENT_TYPE_I          IN VARCHAR(100),
+	P_CHECKOUT_SESSION_ID_I IN VARCHAR(300),
+	P_LIVEMODE_I            IN BOOLEAN,
+	P_RESULT_CD_O           INOUT VARCHAR(30)
+)
+AS $$
+DECLARE
+	v_order     RECORDS_DBO.ORDERS%ROWTYPE;
+	v_item      RECORD;
+	v_new_flag  VARCHAR(1);
+BEGIN
+	IF P_ORDER_NUMBER_I IS NULL OR P_STATUS_I IS NULL THEN
+		RAISE EXCEPTION 'Input parameters cannot be null';
+	END IF;
+	IF P_STATUS_I NOT IN ('expired', 'cancelled') THEN
+		RAISE EXCEPTION 'Status must be expired or cancelled (got %)', P_STATUS_I;
+	END IF;
+
+	SELECT * INTO v_order
+	  FROM RECORDS_DBO.ORDERS
+	 WHERE ORDER_NUMBER = P_ORDER_NUMBER_I
+	   FOR UPDATE;
+
+	IF P_EVENT_ID_I IS NOT NULL THEN
+		CALL RECORDS_API_DBO.AIP_RECORD_STRIPE_EVENT(P_EVENT_ID_I, P_EVENT_TYPE_I, P_CHECKOUT_SESSION_ID_I,
+			P_LIVEMODE_I, 'processed', NULL, v_new_flag);
+		IF v_new_flag = 'N' THEN
+			P_RESULT_CD_O := 'DUPLICATE_EVENT';
+			RETURN;
+		END IF;
+	END IF;
+
+	IF v_order.ORDER_ID IS NULL THEN
+		P_RESULT_CD_O := 'NOT_FOUND';
+		RETURN;
+	END IF;
+	IF v_order.STATUS <> 'pending_payment' THEN
+		P_RESULT_CD_O := 'NOT_PENDING';
+		RETURN;
+	END IF;
+
+	-- Same lock order as AIP_CREATE_ORDER.
+	FOR v_item IN
+		SELECT ORDER_ITEM_ID, VARIANT_ID, UNIT_ID, SLOT_ID, QUANTITY
+		  FROM RECORDS_DBO.ORDER_ITEMS
+		 WHERE ORDER_ID = v_order.ORDER_ID
+		 ORDER BY SLOT_ID NULLS FIRST, UNIT_ID NULLS FIRST, VARIANT_ID
+	LOOP
+		IF v_item.SLOT_ID IS NOT NULL THEN
+			UPDATE PRODUCT_DBO.BREAK_SLOTS
+			SET STATUS = 'available',
+				RESERVED_UNTIL = NULL,
+				ORDER_ID = NULL,
+				CUSTOMER_ID = NULL
+			WHERE SLOT_ID = v_item.SLOT_ID
+			  AND ORDER_ID = v_order.ORDER_ID
+			  AND STATUS = 'reserved';
+		ELSIF v_item.UNIT_ID IS NOT NULL THEN
+			UPDATE PRODUCT_DBO.INVENTORY_UNITS
+			SET STATUS = 'available',
+				RESERVED_UNTIL = NULL,
+				ORDER_ID = NULL
+			WHERE UNIT_ID = v_item.UNIT_ID
+			  AND ORDER_ID = v_order.ORDER_ID
+			  AND STATUS = 'reserved';
+		ELSE
+			UPDATE PRODUCT_DBO.PRODUCT_VARIANTS
+			SET QUANTITY_RESERVED = QUANTITY_RESERVED - v_item.QUANTITY
+			WHERE VARIANT_ID = v_item.VARIANT_ID;
+		END IF;
+	END LOOP;
+
+	UPDATE RECORDS_DBO.PAYMENTS
+	SET STATUS = 'expired',
+		UPDATE_ID = CURRENT_USER,
+		UPDATE_TS = CURRENT_TIMESTAMP
+	WHERE ORDER_ID = v_order.ORDER_ID
+	  AND STATUS = 'open';
+
+	UPDATE RECORDS_DBO.ORDERS
+	SET STATUS = P_STATUS_I,
+		RESERVED_UNTIL = NULL,
+		UPDATE_ID = CURRENT_USER,
+		UPDATE_TS = CURRENT_TIMESTAMP
+	WHERE ORDER_ID = v_order.ORDER_ID;
+
+	P_RESULT_CD_O := 'RELEASED';
+
+	EXCEPTION WHEN OTHERS THEN
+		RAISE EXCEPTION 'Error in AIP_RELEASE_ORDER: %', SQLERRM USING ERRCODE = SQLSTATE;
+END;
+$$ LANGUAGE plpgsql;
